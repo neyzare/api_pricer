@@ -34,15 +34,68 @@ demo.py                    # Démo bout en bout
 ## Démarrage rapide
 
 ```bash
-pip install numpy pandas scikit-learn fastapi yfinance uvicorn
+pip install -r requirements.txt
 
 python demo.py                     # démo complète avec évaluation
 
-uvicorn api:app --reload           # données réelles via yfinance (pas de clé)
+# Développement : API_ENV=development lève l'exigence de clé d'API, ouvre
+# /docs et autorise les origines localhost. À n'utiliser qu'en local.
+API_ENV=development uvicorn api:app --reload
 # export PRICE_ANOMALY_SIMULATED=1 # force le mode simulé (dev/tests)
 # GET http://localhost:8000/stocks/AAPL/anomalies?benchmark=SPY&sector=XLK&styles=true&days=365
 # GET http://localhost:8000/stocks/AAPL/indicators?days=500&history=true
 ```
+
+## Mise en production
+
+L'API est protégée par une couche décrite dans `security.py`, entièrement
+pilotée par variables d'environnement — voir `.env.example` pour le
+modèle complet.
+
+```bash
+# 1. Générer une clé (24 caractères minimum, sinon démarrage refusé)
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+
+# 2. Lancer derrière un reverse proxy qui termine le TLS
+docker build -t price-anomaly .
+docker run -p 8000:8000 --env-file .env price-anomaly
+
+# 3. Appeler avec la clé
+curl -H "X-API-Key: <votre-clé>" \
+     https://api.example.com/stocks/AAPL/indicators
+```
+
+**Fail closed** : en `API_ENV=production` (le défaut), l'application
+*refuse de démarrer* si `API_KEYS` est vide, si une clé fait moins de 24
+caractères, si `CORS_ORIGINS` est absent, vaut `*`, ou contient une origine
+non HTTPS. Une API en ligne sans protection ne se remarque pas ; une API
+qui ne démarre pas, si.
+
+| Protection | Mécanisme |
+|---|---|
+| Authentification | Header `X-API-Key`, comparaison en temps constant |
+| Quota | Token bucket par clé (ou par IP), `429` + `Retry-After` |
+| Charge CPU | Sémaphore `MAX_CONCURRENT_JOBS` + calcul hors boucle asyncio |
+| Injection | Allowlist stricte des symboles avant tout appel sortant |
+| Amplification | Cache 15 min des bougies, timeout `UPSTREAM_TIMEOUT` |
+| Fuite d'info | Erreurs génériques côté client, détails dans les logs ; `/docs` fermé |
+
+Deux points restent à la charge de l'infrastructure :
+
+- **TLS** — à terminer au niveau du reverse proxy ; l'application émet déjà
+  `Strict-Transport-Security`.
+- **Quota global** — le token bucket est *par processus*. Avec `--workers 2`,
+  la limite effective vaut `2 × RATE_LIMIT_RPM`. C'est un garde-fou qui
+  protège même si le proxy est mal configuré, pas un remplacement du
+  `limit_req` de Nginx ou de son équivalent.
+
+### Coût d'une requête
+
+`/anomalies` est délibérément lourd : ~2,4 s de CPU pour `days=500`, ~10 s
+pour `days=1500` (Isolation Forest ré-entraîné toutes les 21 séances). Ce
+n'est pas un endpoint à exposer sans quota — c'est précisément pourquoi
+`MLConfig.n_jobs` vaut 1 : en service web, la concurrence doit venir des
+requêtes, pas de l'algorithme, sinon une seule requête sature la machine.
 
 ## Les deux endpoints, et leur partage des rôles
 

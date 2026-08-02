@@ -62,6 +62,13 @@ class MLConfig(BaseModel):
     n_estimators: int = Field(300, ge=50)
     min_train_size: int = Field(120, ge=60, description="Points minimum avant de scorer")
     random_state: int = 42
+    n_jobs: int = Field(
+        1,
+        description="Cœurs par forêt. 1 par défaut : en service web la "
+        "concurrence vient des requêtes, pas de l'algorithme — laisser "
+        "scikit-learn prendre tous les cœurs (-1) fait qu'une seule requête "
+        "sature la machine et permet un déni de service à moindre coût.",
+    )
 
 
 class ScoringConfig(BaseModel):

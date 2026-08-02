@@ -1,0 +1,16 @@
+.venv/
+venv/
+__pycache__/
+*.pyc
+.git/
+.gitignore
+.idea/
+.vscode/
+.DS_Store
+.env
+.env.*
+!.env.example
+README.md
+demo.py
+*.md
+.claude/

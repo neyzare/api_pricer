@@ -1,0 +1,10 @@
+# Dépendances de production, versions figées.
+# Build reproductible : un déploiement ne doit jamais tirer une version
+# différente de celle qui a été testée.
+fastapi==0.139.2
+uvicorn[standard]==0.51.0
+pydantic==2.13.4
+pandas==3.0.3
+numpy==2.5.1
+scikit-learn==1.9.0
+yfinance==1.5.1

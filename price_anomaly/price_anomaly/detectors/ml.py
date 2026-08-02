@@ -67,7 +67,7 @@ def isolation_forest_signal(
             n_estimators=cfg.n_estimators,
             contamination=cfg.contamination,
             random_state=cfg.random_state,
-            n_jobs=-1,
+            n_jobs=cfg.n_jobs,
         )
         model.fit(valid.loc[train_idx])
 

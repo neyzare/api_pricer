@@ -22,22 +22,29 @@ DataFrame OHLCV et ne sait pas d'où il vient.
 """
 
 import asyncio
+import logging
 import os
+import time
 from datetime import date, timedelta
 from typing import Protocol
 
 import pandas as pd
 import yfinance as yf
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
 import numpy as np
 
+import security
 from price_anomaly import AnomalyPipeline, DetectorConfig
 from price_anomaly.features import log_returns
 from price_anomaly.indicators import compute_indicators, indicator_history
 from price_anomaly.simulate import make_market, _ohlcv_from_close
+
+logger = logging.getLogger("price_anomaly.api")
 
 # Proxys ETF des facteurs de style : spreads liquides et traitables
 STYLE_PROXIES = {
@@ -55,6 +62,44 @@ class CandleProvider(Protocol):
     async def get_candles(self, symbol: str, days: int) -> pd.DataFrame: ...
 
 
+class CandleCache:
+    """Cache mémoire à TTL des bougies téléchargées.
+
+    Deux rôles. Fonctionnel : les cours journaliers ne bougent qu'une fois
+    par séance, retélécharger SPY à chaque requête n'apporte rien. Sécurité :
+    sans cache, une seule requête `styles=true&sector=XLK` déclenche sept
+    appels sortants — une amplification 7× que n'importe qui peut boucler
+    jusqu'à faire bannir l'IP du serveur par Yahoo.
+    """
+
+    def __init__(self, ttl_seconds: int = 900, max_entries: int = 512):
+        self._ttl = ttl_seconds
+        self._max = max_entries
+        self._store: dict[tuple[str, int], tuple[float, pd.DataFrame]] = {}
+        self._lock = asyncio.Lock()
+
+    async def get(self, key: tuple[str, int]) -> pd.DataFrame | None:
+        async with self._lock:
+            entry = self._store.get(key)
+            if entry and time.monotonic() - entry[0] < self._ttl:
+                return entry[1]
+            self._store.pop(key, None)
+            return None
+
+    async def put(self, key: tuple[str, int], df: pd.DataFrame) -> None:
+        async with self._lock:
+            # Borne dure : le cache est indexé par (symbole, days) et un
+            # client peut faire varier les deux à volonté. Sans plafond,
+            # c'est une fuite mémoire pilotable de l'extérieur.
+            if len(self._store) >= self._max:
+                oldest = min(self._store, key=lambda k: self._store[k][0])
+                self._store.pop(oldest, None)
+            self._store[key] = (time.monotonic(), df)
+
+
+_candle_cache = CandleCache()
+
+
 class YFinanceProvider:
     """Provider réel : bougies journalières via yfinance (Yahoo Finance).
 
@@ -62,10 +107,31 @@ class YFinanceProvider:
     bloquant est déporté dans un thread pour ne pas figer la boucle asyncio.
     On demande `days` jours calendaires en amont — Yahoo ne renvoie que les
     jours de bourse, ce qui laisse ~252 séances pour 365 jours calendaires.
+
+    L'appel est borné par un timeout : `asyncio.to_thread` puise dans un
+    pool de taille limitée, et un upstream qui ne répond jamais finit par
+    épuiser ce pool — l'API entière cesse alors de répondre.
     """
 
     async def get_candles(self, symbol: str, days: int) -> pd.DataFrame:
-        return await asyncio.to_thread(self._fetch, symbol.upper(), days)
+        symbol = security.validate_symbol(symbol)
+        key = (symbol, days)
+
+        cached = await _candle_cache.get(key)
+        if cached is not None:
+            return cached
+
+        try:
+            df = await asyncio.wait_for(
+                asyncio.to_thread(self._fetch, symbol, days),
+                timeout=security.UPSTREAM_TIMEOUT,
+            )
+        except TimeoutError:
+            logger.warning("timeout yfinance symbol=%s days=%s", symbol, days)
+            raise HTTPException(504, "Le fournisseur de données n'a pas répondu à temps.")
+
+        await _candle_cache.put(key, df)
+        return df
 
     @staticmethod
     def _fetch(symbol: str, days: int) -> pd.DataFrame:
@@ -76,11 +142,16 @@ class YFinanceProvider:
                 interval="1d",
                 auto_adjust=True,
             )
+        except HTTPException:
+            raise
         except Exception as exc:  # réseau, symbole malformé...
-            raise HTTPException(502, f"Erreur yfinance pour {symbol} : {exc}")
+            # Le détail de l'exception (chemins, versions, réponse upstream)
+            # reste dans les logs et ne part jamais au client.
+            logger.warning("échec yfinance symbol=%s : %s", symbol, exc, exc_info=True)
+            raise HTTPException(502, "Le fournisseur de données est indisponible.")
 
         if raw.empty:
-            raise HTTPException(404, f"Pas de données pour {symbol}")
+            raise HTTPException(404, "Aucune donnée disponible pour ce symbole.")
 
         df = pd.DataFrame(
             {
@@ -128,6 +199,9 @@ class SimulatedProvider:
         return _ohlcv_from_close(close, rng).set_axis(factors.index).tail(days)
 
     async def get_candles(self, symbol: str, days: int) -> pd.DataFrame:
+        # Même validation qu'en prod : le mode simulé sert aussi de banc de
+        # test, il ne doit pas accepter ce que la prod refuse.
+        symbol = security.validate_symbol(symbol)
         if not self._cache:
             # n >= 500 : les anomalies injectées vont jusqu'au jour 450
             market = make_market(n=max(days, 500), seed=7)
@@ -234,23 +308,61 @@ app = FastAPI(
     title="Price Anomaly API",
     description="Détection d'anomalies de prix multi-signaux (stat + régime + multi-facteurs + ML)",
     version="1.0.0",
+    # La documentation interactive décrit toute la surface d'attaque et n'a
+    # rien à faire sur une API publique : ouverte en dev, fermée en prod.
+    docs_url=None if security.IS_PRODUCTION else "/docs",
+    redoc_url=None,
+    openapi_url=None if security.IS_PRODUCTION else "/openapi.json",
 )
 
 # CORS : autorise le front FinanTrack (autre origine) à appeler l'API depuis
-# le navigateur. Origines configurables via CORS_ORIGINS (séparées par des
-# virgules) ; par défaut les serveurs de dev locaux courants.
-_default_origins = "http://localhost:5173,http://localhost:3000"
-cors_origins = [
-    o.strip()
-    for o in os.environ.get("CORS_ORIGINS", _default_origins).split(",")
-    if o.strip()
-]
+# le navigateur. Origines validées par `security.resolve_cors_origins` — le
+# joker et les origines non HTTPS sont refusés en production.
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=cors_origins,
+    allow_origins=security.resolve_cors_origins(),
     allow_methods=["GET"],
-    allow_headers=["*"],
+    allow_headers=["X-API-Key", "Content-Type"],
+    max_age=600,
 )
+
+app.add_middleware(GZipMiddleware, minimum_size=1024)
+
+# Sémaphore global : le pipeline est lourd (jusqu'à ~10 s de CPU pour
+# days=1500). Sans plafond de concurrence, quelques requêtes simultanées
+# saturent toutes les cœurs de la machine et le service ne répond plus.
+# On préfère faire patienter que s'effondrer.
+_compute_slots = asyncio.Semaphore(security.MAX_CONCURRENT_JOBS)
+
+
+@app.middleware("http")
+async def security_headers(request: Request, call_next):
+    """En-têtes de durcissement sur toutes les réponses.
+
+    L'API ne sert que du JSON, mais un navigateur qui reçoit une réponse
+    d'erreur peut tenter de la sniffer ; ces en-têtes ferment cette porte
+    et empêchent l'encadrement de l'API dans une iframe tierce.
+    """
+    response = await call_next(request)
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    response.headers["X-Frame-Options"] = "DENY"
+    response.headers["Referrer-Policy"] = "no-referrer"
+    response.headers["Cache-Control"] = "no-store"
+    if security.IS_PRODUCTION:
+        response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
+    return response
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception):
+    """Filet de sécurité : aucune trace ne doit fuiter vers le client.
+
+    Sans ce handler, une exception inattendue dans le pipeline (données
+    upstream malformées, par exemple) remonte avec sa stack trace selon la
+    configuration du serveur — chemins de fichiers et versions inclus.
+    """
+    logger.exception("erreur non gérée sur %s", request.url.path)
+    return JSONResponse(status_code=500, content={"detail": "Erreur interne."})
 
 
 def get_provider() -> tuple[CandleProvider, str]:
@@ -261,8 +373,10 @@ def get_provider() -> tuple[CandleProvider, str]:
 
 @app.get("/health")
 async def health():
-    _, source = get_provider()
-    return {"status": "ok", "data_source": source}
+    """Sonde de vivacité. Volontairement non authentifiée (les orchestrateurs
+    n'ont pas de clé) et volontairement muette : elle ne révèle ni la source
+    de données, ni la version, ni la configuration."""
+    return {"status": "ok"}
 
 
 async def build_factor_returns(
@@ -298,7 +412,11 @@ async def build_factor_returns(
     return pd.DataFrame(factors) if factors else None
 
 
-@app.get("/stocks/{symbol}/anomalies", response_model=AnomalyResponse)
+@app.get(
+    "/stocks/{symbol}/anomalies",
+    response_model=AnomalyResponse,
+    dependencies=[Depends(security.require_api_key), Depends(security.enforce_rate_limit)],
+)
 async def get_anomalies(
     symbol: str,
     benchmark: str | None = Query("SPY", description="Benchmark marché → facteur 'market' (None pour désactiver)"),
@@ -307,6 +425,14 @@ async def get_anomalies(
     days: int = Query(365, ge=120, le=1500),
     threshold: float = Query(0.45, gt=0, le=1, description="Seuil du score composite"),
 ):
+    # Validation avant tout appel sortant : ces trois chaînes finissent dans
+    # le chemin d'une URL construite par yfinance sans échappement.
+    symbol = security.validate_symbol(symbol)
+    if benchmark:
+        benchmark = security.validate_symbol(benchmark, "benchmark")
+    if sector:
+        sector = security.validate_symbol(sector, "sector")
+
     provider, source = get_provider()
 
     df = await provider.get_candles(symbol, days)
@@ -326,7 +452,15 @@ async def get_anomalies(
     config.scoring.composite_threshold = threshold
 
     pipeline = AnomalyPipeline(config)
-    result = pipeline.run(df, benchmark_close=bench_close, factor_returns=factor_returns)
+
+    # `pipeline.run` est du calcul NumPy/scikit-learn purement synchrone et
+    # long : l'exécuter dans la coroutine bloquerait la boucle d'événements
+    # et donc TOUTES les requêtes en cours, /health compris. On le déporte
+    # dans un thread, sous sémaphore pour borner la charge CPU totale.
+    async with _compute_slots:
+        result = await asyncio.to_thread(
+            pipeline.run, df, benchmark_close=bench_close, factor_returns=factor_returns
+        )
     report = pipeline.report(result)
 
     anomalies = [
@@ -358,7 +492,11 @@ async def get_anomalies(
     )
 
 
-@app.get("/stocks/{symbol}/indicators", response_model=IndicatorsResponse)
+@app.get(
+    "/stocks/{symbol}/indicators",
+    response_model=IndicatorsResponse,
+    dependencies=[Depends(security.require_api_key), Depends(security.enforce_rate_limit)],
+)
 async def get_indicators(
     symbol: str,
     days: int = Query(365, ge=60, le=1500),
@@ -375,13 +513,16 @@ async def get_indicators(
     365 jours calendaires ≈ 251 séances, donc elle n'existe qu'à partir de
     la 200e. Demander `days=500` la rend disponible sur toute la période.
     """
+    symbol = security.validate_symbol(symbol)
     provider, source = get_provider()
 
     df = await provider.get_candles(symbol, days)
     if len(df) < 30:
         raise HTTPException(422, f"Historique insuffisant ({len(df)} jours, minimum 30)")
 
-    data = compute_indicators(df)
+    # Bien plus léger que le pipeline complet, mais `pivot_levels` reste une
+    # boucle Python sur toutes les séances : hors boucle d'événements aussi.
+    data = await asyncio.to_thread(compute_indicators, df)
 
     return IndicatorsResponse(
         symbol=symbol.upper(),
