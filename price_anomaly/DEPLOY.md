@@ -53,10 +53,10 @@ d'image).
 API_ENV=production
 API_KEYS=<clé générée — voir plus bas>
 CORS_ORIGINS=https://api-pricer.<IP_DU_VPS>.sslip.io
-RATE_LIMIT_RPM=30
-RATE_LIMIT_BURST=10
+RATE_LIMIT_RPM=20
+RATE_LIMIT_BURST=8
 MAX_CONCURRENT_JOBS=2
-WEB_CONCURRENCY=2
+WEB_CONCURRENCY=3
 UPSTREAM_TIMEOUT=15
 TRUST_PROXY_HEADERS=1
 ```
@@ -74,22 +74,31 @@ n'existe, y mettre l'URL de l'API elle-même est neutre — CORS ne concerne
 que les appels depuis un navigateur, pas `curl` ni un appel serveur à
 serveur. À remplacer par l'origine réelle du front le jour où il y en a un.
 
-### Dimensionnement
+### Dimensionnement (VPS 8 vCPU / 16 Go)
 
-Les deux plafonds ne protègent pas la même ressource :
+**Trois de ces réglages sont par worker, pas globaux.** `MAX_CONCURRENT_JOBS`
+comme le token bucket vivent au niveau module (`_compute_slots`,
+`api.py:335`), et chaque worker uvicorn est un processus qui importe ce
+module pour son propre compte. Les plafonds réels se multiplient donc par
+`WEB_CONCURRENCY` :
 
-- `MAX_CONCURRENT_JOBS` borne le **CPU**. Une requête `/anomalies` coûte
-  ~2,4 s de CPU à `days=500` et ~10 s à `days=1500`. Le régler à
-  `nombre de vCPU − 1` ; au-delà, quelques requêtes simultanées suffisent à
-  saturer la machine — et Coolify tourne sur le même VPS.
-- `WEB_CONCURRENCY` borne la **RAM**. ~150 Mo par worker (307 Mo mesurés à
-  2 workers après une requête `/anomalies days=500`). Sur un VPS de 4 Go
-  qui héberge déjà Coolify, Traefik et leur base de données, 2 workers est
-  un choix prudent.
+| Réglage | Valeur | Plafond réel |
+|---|---|---|
+| `WEB_CONCURRENCY` | 3 | 3 processus, ~450 Mo de RAM |
+| `MAX_CONCURRENT_JOBS` | 2 | **6** calculs lourds simultanés |
+| `RATE_LIMIT_RPM` | 20 | **60** req/min par client |
+| `RATE_LIMIT_BURST` | 8 | **24** de rafale par client |
 
-Attention à l'interaction : le token bucket est **par processus**, donc le
-quota réel vaut `WEB_CONCURRENCY × RATE_LIMIT_RPM`. Avec les valeurs
-ci-dessus, un client dispose de 60 req/min et non 30.
+C'est le piège de ce déploiement : laisser `MAX_CONCURRENT_JOBS` à son
+défaut (`vCPU − 1`, soit 7) donnerait `3 × 7 = 21` calculs concurrents sur
+8 cœurs. Or une requête `/anomalies` coûte ~2,4 s de CPU à `days=500` et
+~10 s à `days=1500` — la machine s'effondrerait, Traefik compris, et les
+health checks échoueraient jusqu'au redémarrage du conteneur par Coolify.
+
+Le plafond de 6 laisse 2 vCPU à Coolify, Traefik et au système. La RAM
+n'est pas la contrainte ici : ~150 Mo par worker sur 16 Go disponibles, on
+peut monter `WEB_CONCURRENCY` bien plus haut — mais il faudrait alors
+baisser `MAX_CONCURRENT_JOBS` d'autant pour que le produit reste à 6.
 
 ## 4. Health check
 
