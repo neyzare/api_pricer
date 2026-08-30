@@ -50,7 +50,8 @@ API_ENV=development uvicorn api:app --reload
 
 L'API est protégée par une couche décrite dans `security.py`, entièrement
 pilotée par variables d'environnement — voir `.env.example` pour le
-modèle complet.
+modèle complet. Le déploiement pas à pas sur Coolify (Traefik, TLS,
+dimensionnement) est décrit dans [`DEPLOY.md`](DEPLOY.md).
 
 ```bash
 # 1. Générer une clé (24 caractères minimum, sinon démarrage refusé)

@@ -50,9 +50,19 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 #   contourner le quota par IP — ne laisser '*' que si le conteneur n'est
 #   joignable que par le proxy (réseau Docker interne).
 # --no-server-header : ne pas annoncer la version du serveur.
-CMD ["uvicorn", "api:app", \
-     "--host", "0.0.0.0", "--port", "8000", \
-     "--workers", "2", \
-     "--proxy-headers", "--forwarded-allow-ips", "*", \
-     "--no-server-header", \
-     "--timeout-keep-alive", "20"]
+#
+# WEB_CONCURRENCY : nombre de workers, ajustable sans reconstruire l'image.
+#   Chaque worker charge pandas/numpy/scikit-learn : ~150 Mo de RSS,
+#   mesuré à 307 Mo pour 2 workers après une requête /anomalies days=500.
+#   Chaque worker a aussi son propre token bucket, donc le quota effectif
+#   vaut workers × RATE_LIMIT_RPM. Se dimensionne sur la RAM disponible —
+#   c'est MAX_CONCURRENT_JOBS, pas le nombre de workers, qui borne le CPU.
+# `exec` garde uvicorn en PID 1 : sans lui le shell intercepte SIGTERM et
+#   l'arrêt du conteneur finit par un kill au bout du délai de grâce.
+ENV WEB_CONCURRENCY=2
+CMD ["sh", "-c", "exec uvicorn api:app \
+     --host 0.0.0.0 --port 8000 \
+     --workers ${WEB_CONCURRENCY} \
+     --proxy-headers --forwarded-allow-ips '*' \
+     --no-server-header \
+     --timeout-keep-alive 20"]
